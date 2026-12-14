@@ -117,10 +117,14 @@ class _LanScanState extends State<LanScan> {
           }
         }
         if (up) {
-          try {
-            h.name = (await InternetAddress(ip).reverse().timeout(const Duration(seconds: 2))).host;
-          } catch (_) {}
-          if (h.name == ip) h.name = '';
+          final fd = reverseName(ip), fn = netbiosQuery(ip), fm = mdnsName(ip);
+          var name = await fd;
+          final nb = await fn;
+          final mn = await fm;
+          if (name.isEmpty && nb != null && nb.name.isNotEmpty) name = nb.name;
+          if (name.isEmpty) name = mn;
+          h.name = name;
+          if (nb != null && nb.mac.isNotEmpty) h.mac = nb.mac;
           if (mounted) setState(() => hosts.add(h));
         }
         if (mounted) setState(() => done++);
@@ -132,10 +136,8 @@ class _LanScanState extends State<LanScan> {
     final arp = await readArp();
     for (final h in hosts) {
       final m = arp[h.ip];
-      if (m != null) {
-        h.mac = m;
-        h.vendor = vendorOf(m);
-      }
+      if (m != null) h.mac = m;
+      if (h.mac.isNotEmpty) h.vendor = vendorOf(h.mac);
       h.type = guessType(h.ports, h.vendor);
       if (hadKnown && !knownIps.contains(h.ip)) h.isNew = true;
     }
@@ -147,7 +149,8 @@ class _LanScanState extends State<LanScan> {
     if (mounted) {
       setState(() {
         running = false;
-        status = '${completed ? 'Done' : 'Stopped'} in ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} s';
+        status = '${completed ? 'Done' : 'Stopped'} in ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} s'
+        if (Platform.isAndroid && hosts.isNotEmpty && hosts.every((h) => h.mac.isEmpty)) status += ' • MAC hidden by Android OS';
       });
     }
   }

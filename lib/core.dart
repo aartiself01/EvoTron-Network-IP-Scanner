@@ -167,26 +167,43 @@ Future<double?> pingOnce(String host, {int timeoutMs = 2000}) async {
 // ---------- ARP / MAC ----------
 Future<Map<String, String>> readArp() async {
   final m = <String, String>{};
-  try {
-    if (Platform.isWindows) {
+  final ipRe = RegExp(r'^\d+\.\d+\.\d+\.\d+$');
+  void add(String ip, String mac) {
+    final x = mac.toUpperCase().replaceAll('-', ':');
+    if (x != '00:00:00:00:00:00' && x.length == 17) m[ip] = x;
+  }
+
+  if (Platform.isWindows) {
+    try {
       final r = await Process.run('arp', ['-a']);
       final re = RegExp(r'(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5})');
       for (final l in r.stdout.toString().split('\n')) {
         final x = re.firstMatch(l);
-        if (x != null) m[x.group(1)!] = x.group(2)!.replaceAll('-', ':').toUpperCase();
+        if (x != null) add(x.group(1)!, x.group(2)!);
       }
-    } else {
-      final f = File('/proc/net/arp'); // blocked on Android 10+, then MAC stays empty
-      if (await f.exists()) {
-        for (final l in await f.readAsLines()) {
-          final c = l.split(RegExp(r'\s+'));
-          if (c.length >= 4 && ipToInt(c[0]) != null && c[3] != '00:00:00:00:00:00') {
-            m[c[0]] = c[3].toUpperCase();
-          }
-        }
-      }
+    } catch (_) {}
+    return m;
+  }
+  // Android / Linux: /proc/net/arp, then "ip neigh"
+  try {
+    for (final l in await File('/proc/net/arp').readAsLines()) {
+      final c = l.split(RegExp(r'\s+'));
+      if (c.length >= 4 && ipRe.hasMatch(c[0])) add(c[0], c[3]);
     }
   } catch (_) {}
+  if (m.isEmpty) {
+    final re = RegExp(r'(\d+\.\d+\.\d+\.\d+)\s+.*?(?:lladdr\s+|\s)([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})');
+    for (final exe in ['ip', '/system/bin/ip']) {
+      try {
+        final r = await Process.run(exe, ['neigh']);
+        for (final l in r.stdout.toString().split('\n')) {
+          final x = re.firstMatch(l);
+          if (x != null) add(x.group(1)!, x.group(2)!);
+        }
+        if (m.isNotEmpty) break;
+      } catch (_) {}
+    }
+  }
   return m;
 }
 
@@ -301,16 +318,171 @@ List<String>? expandTargets(String input) {
   return out.isEmpty ? null : out;
 }
 
-/// Every IPv4 address on this device (all adapters, incl. alias IPs) turned into an x.y.z.0/24 range.
+/// LAN ranges of this device as x.y.z.0/24. Skips mobile-data (192.0.0.x CLAT), VPN, virtual adapters
+/// and anything that is not a private address (10.x, 172.16-31.x, 192.168.x).
 Future<List<String>> localSubnets() async {
+  const exact = ['lo'];
+  const prefix = ['rmnet', 'ccmni', 'v4-', 'clat', 'tun', 'dummy', 'p2p', 'docker', 'veth', 'pseudo'];
+  const contains = ['vethernet', 'vmware', 'virtualbox', 'vbox', 'wsl', 'hyper-v', 'loopback', 'tailscale', 'zerotier'];
+  bool priv(String s) {
+    final p = s.split('.').map(int.tryParse).toList();
+    if (p.length != 4 || p.contains(null)) return false;
+    final a = p[0]!, b = p[1]!;
+    return a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+  }
+
   final out = <String>[];
   for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+    final n = i.name.toLowerCase();
+    if (exact.contains(n) || prefix.any(n.startsWith) || contains.any(n.contains)) continue;
     for (final a in i.addresses) {
-      final s = a.address;
-      if (a.isLoopback || s.startsWith('169.254.')) continue;
-      final c = '${s.split('.').take(3).join('.')}.0/24';
+      if (a.isLoopback || !priv(a.address)) continue;
+      final c = '${a.address.split('.').take(3).join('.')}.0/24';
       if (!out.contains(c)) out.add(c);
     }
   }
   return out;
+}
+
+// ---------- hostname discovery (same code on Windows and Android) ----------
+Future<String> reverseName(String ip) async {
+  try {
+    final h = (await InternetAddress(ip).reverse().timeout(const Duration(seconds: 2))).host;
+    return h == ip ? '' : h;
+  } catch (_) {
+    return '';
+  }
+}
+
+int _skipName(List<int> b, int p) {
+  while (p < b.length) {
+    final l = b[p];
+    if (l == 0) return p + 1;
+    if ((l & 0xC0) == 0xC0) return p + 2;
+    p += l + 1;
+  }
+  return p;
+}
+
+String _readName(List<int> b, int start) {
+  final labels = <String>[];
+  var p = start, jumps = 0;
+  while (p < b.length && jumps < 10) {
+    final l = b[p];
+    if (l == 0) break;
+    if ((l & 0xC0) == 0xC0) {
+      p = ((l & 0x3F) << 8) | b[p + 1];
+      jumps++;
+      continue;
+    }
+    labels.add(String.fromCharCodes(b.sublist(p + 1, p + 1 + l)));
+    p += l + 1;
+  }
+  return labels.join('.');
+}
+
+class NbInfo {
+  final String name, mac;
+  const NbInfo(this.name, this.mac);
+}
+
+/// NetBIOS node-status query (UDP 137). Windows PCs answer with their computer name AND MAC address.
+Future<NbInfo?> netbiosQuery(String ip, {int ms = 700}) async {
+  try {
+    final s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    try {
+      final q = <int>[0x13, 0x37, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x20, 0x43, 0x4B, ...List.filled(30, 0x41), 0, 0, 0x21, 0, 1];
+      s.send(q, InternetAddress(ip), 137);
+      final c = Completer<NbInfo?>();
+      final sub = s.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final d = s.receive();
+        if (d == null || c.isCompleted) return;
+        try {
+          c.complete(_parseNbstat(d.data));
+        } catch (_) {
+          c.complete(null);
+        }
+      });
+      final r = await c.future.timeout(Duration(milliseconds: ms), onTimeout: () => null);
+      await sub.cancel();
+      return r;
+    } finally {
+      s.close();
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
+NbInfo? _parseNbstat(List<int> b) {
+  if (b.length < 57) return null;
+  var p = 12;
+  p = (b[p] & 0xC0) == 0xC0 ? p + 2 : _skipName(b, p);
+  p += 10;
+  final n = b[p];
+  var off = p + 1;
+  var name = '';
+  for (var i = 0; i < n && off + 18 <= b.length; i++, off += 18) {
+    final nm = String.fromCharCodes(b.sublist(off, off + 15)).trim();
+    final suffix = b[off + 15];
+    final flags = (b[off + 16] << 8) | b[off + 17];
+    if (name.isEmpty && suffix == 0 && (flags & 0x8000) == 0) name = nm;
+  }
+  var mac = '';
+  if (off + 6 <= b.length) {
+    mac = b.sublist(off, off + 6).map((x) => x.toRadixString(16).padLeft(2, '0')).join(':').toUpperCase();
+    if (mac == '00:00:00:00:00:00') mac = '';
+  }
+  return NbInfo(name, mac);
+}
+
+/// Unicast mDNS reverse lookup (UDP 5353). Apple devices, Linux (avahi), printers, Chromecast answer this.
+Future<String> mdnsName(String ip, {int ms = 700}) async {
+  try {
+    final q = <int>[0x42, 0x42, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for (final l in '${ip.split('.').reversed.join('.')}.in-addr.arpa'.split('.')) {
+      q.add(l.length);
+      q.addAll(l.codeUnits);
+    }
+    q.addAll([0, 0, 12, 0, 1]);
+    final s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    try {
+      s.send(q, InternetAddress(ip), 5353);
+      final c = Completer<String>();
+      final sub = s.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final d = s.receive();
+        if (d == null || c.isCompleted) return;
+        c.complete(_ptrName(d.data));
+      });
+      final r = await c.future.timeout(Duration(milliseconds: ms), onTimeout: () => '');
+      await sub.cancel();
+      return r;
+    } finally {
+      s.close();
+    }
+  } catch (_) {
+    return '';
+  }
+}
+
+String _ptrName(List<int> b) {
+  try {
+    final qd = (b[4] << 8) | b[5], an = (b[6] << 8) | b[7];
+    if (an == 0) return '';
+    var p = 12;
+    for (var i = 0; i < qd; i++) {
+      p = _skipName(b, p) + 4;
+    }
+    p = _skipName(b, p);
+    final type = (b[p] << 8) | b[p + 1];
+    p += 10;
+    if (type != 12) return '';
+    var n = _readName(b, p);
+    if (n.endsWith('.local')) n = n.substring(0, n.length - 6);
+    return n;
+  } catch (_) {
+    return '';
+  }
 }
